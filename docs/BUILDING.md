@@ -70,6 +70,9 @@ REMOTE_OPS_TEST_ADDR=192.168.1.50:18022 REMOTE_OPS_TEST_ROOT=/tmp/remoteops-test
 # 测试脚本与产物须在同一运行平台。
 python3 tools/verify_agent_update.py --agent /path/to/agent --proxy /path/to/proxy
 
+# 验证自定义 PSK、错误密钥拒绝及更新后重连。
+python3 tools/verify_agent_update.py --psk 'test-only-secret' --agent /path/to/agent --proxy /path/to/proxy
+
 # Linux：故意让旧 Agent 保持 zombie，完整更新成功后才回收。
 python3 tools/verify_agent_update.py --defer-reap --agent /path/to/agent --proxy /path/to/proxy
 

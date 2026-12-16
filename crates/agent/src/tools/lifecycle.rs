@@ -130,6 +130,8 @@ struct UpdateManifest {
     health: PathBuf,
     helper: PathBuf,
     restart_args: Vec<String>,
+    #[serde(default)]
+    requires_psk: bool,
     // Systemd unit supervising the Agent, when there is one. The helper hands the
     // restarted Agent back to that unit so the final process stays supervised.
     #[serde(default)]
@@ -371,6 +373,15 @@ pub fn prepare_agent_update(
     max_transfer_bytes: u64,
     restart_args: &[String],
 ) -> AgentResult<Value> {
+    prepare_agent_update_with_psk(expected_sha256, max_transfer_bytes, restart_args, None)
+}
+
+pub fn prepare_agent_update_with_psk(
+    expected_sha256: &str,
+    max_transfer_bytes: u64,
+    restart_args: &[String],
+    psk: Option<&str>,
+) -> AgentResult<Value> {
     validate_sha256(expected_sha256)?;
     let target = std::env::current_exe()
         .map_err(|error| AgentError::io("determine current executable", error))?;
@@ -380,6 +391,7 @@ pub fn prepare_agent_update(
         expected_sha256,
         max_transfer_bytes,
         restart_args,
+        psk,
         &target,
         &staged,
     );
@@ -393,6 +405,7 @@ fn prepare_agent_update_inner(
     expected_sha256: &str,
     max_transfer_bytes: u64,
     restart_args: &[String],
+    psk: Option<&str>,
     target: &Path,
     staged: &Path,
 ) -> AgentResult<Value> {
@@ -456,6 +469,7 @@ fn prepare_agent_update_inner(
         health,
         helper: helper.clone(),
         restart_args: restart_args.to_vec(),
+        requires_psk: psk.is_some(),
         unit: systemd_unit_of_self(),
         attempt_id: Some(suffix.clone()),
         candidate_sha256: Some(actual_sha256.clone()),
@@ -472,9 +486,11 @@ fn prepare_agent_update_inner(
             "write update receipt: {error}"
         )));
     }
-    let spawn = Command::new(&helper)
-        .arg("--update-helper")
-        .arg(&manifest_path)
+    let mut command = Command::new(&helper);
+    command.arg("--update-helper").arg(&manifest_path);
+    // Pass the PSK directly to the helper so recovery files never contain it.
+    command.args(psk);
+    let spawn = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -505,6 +521,10 @@ fn prepare_agent_update_inner(
 }
 
 pub fn run_update_helper(manifest_path: &Path) -> Result<(), String> {
+    run_update_helper_with_psk(manifest_path, None)
+}
+
+pub fn run_update_helper_with_psk(manifest_path: &Path, psk: Option<&str>) -> Result<(), String> {
     let (file, _) =
         super::files::ensure_regular_file(manifest_path).map_err(|error| error.to_string())?;
     let mut manifest_bytes = Vec::new();
@@ -514,8 +534,15 @@ pub fn run_update_helper(manifest_path: &Path) -> Result<(), String> {
     if manifest_bytes.len() > 64 * 1024 {
         return Err("update manifest exceeds 64 KiB".into());
     }
-    let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)
+    let mut manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("parse update manifest: {error}"))?;
+    match (manifest.requires_psk, psk) {
+        (true, Some(psk)) if !psk.is_empty() => {
+            manifest.restart_args.extend(["--psk".into(), psk.into()]);
+        }
+        (false, None) => {}
+        _ => return Err("update helper PSK does not match the manifest requirements".into()),
+    }
     if let Err(error) = wait_for_parent_exit(manifest.parent_pid) {
         let _ = write_update_receipt(&manifest, "unconfirmed", Some(error.clone()));
         return Err(error);
@@ -1132,6 +1159,7 @@ mod tests {
             health: root.path().join("health"),
             helper: root.path().join("helper"),
             restart_args: vec![],
+            requires_psk: false,
             unit: None,
             attempt_id: Some("unique-attempt".into()),
             candidate_sha256: Some("a".repeat(64)),

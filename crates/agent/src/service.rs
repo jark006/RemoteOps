@@ -230,7 +230,16 @@ impl Drop for RequestGuard {
 }
 
 pub fn serve(listener: TcpListener, max_transfer_bytes: u64) -> Result<(), ServiceError> {
+    serve_with_psk(listener, max_transfer_bytes, None)
+}
+
+pub fn serve_with_psk(
+    listener: TcpListener,
+    max_transfer_bytes: u64,
+    psk: Option<String>,
+) -> Result<(), ServiceError> {
     listener.set_nonblocking(true)?;
+    let psk = psk.map(Arc::<str>::from);
     let manager = Arc::new(ConnectionManager::new());
     let jobs = Arc::new(JobManager::new());
     let (action_sender, action_receiver) = mpsc::channel();
@@ -266,10 +275,16 @@ pub fn serve(listener: TcpListener, max_transfer_bytes: u64) -> Result<(), Servi
                     }
                 };
                 let jobs = Arc::clone(&jobs);
+                let psk = psk.clone();
                 let action_sender = action_sender.clone();
                 handlers.push(thread::spawn(move || {
-                    match handle_registered_connection(stream, candidate, max_transfer_bytes, &jobs)
-                    {
+                    match handle_registered_connection(
+                        stream,
+                        candidate,
+                        max_transfer_bytes,
+                        &jobs,
+                        psk.as_deref(),
+                    ) {
                         Ok(ConnectionAction::Continue) => {}
                         Ok(action @ ConnectionAction::RestartAgent) => {
                             let _ = action_sender.send(action);
@@ -352,7 +367,7 @@ pub fn handle_connection(
         SessionOptions::agent(),
         DEFAULT_MAX_CONTROL_BYTES,
     )?;
-    handle_session(session, peer, max_transfer_bytes, jobs, None)
+    handle_session(session, peer, max_transfer_bytes, jobs, None, None)
 }
 
 fn handle_registered_connection(
@@ -360,6 +375,7 @@ fn handle_registered_connection(
     candidate: CandidateConnection,
     max_transfer_bytes: u64,
     jobs: &JobManager,
+    psk: Option<&str>,
 ) -> Result<ConnectionAction, ServiceError> {
     let peer = stream
         .peer_addr()
@@ -367,13 +383,13 @@ fn handle_registered_connection(
         .unwrap_or_else(|_| "unknown".to_string());
     let session = Session::accept(
         stream,
-        BUILTIN_PSK,
+        psk.map_or(BUILTIN_PSK, str::as_bytes),
         SessionOptions::agent(),
         DEFAULT_MAX_CONTROL_BYTES,
     )?;
     match candidate.claim() {
         ClaimOutcome::Active(lease) => {
-            handle_session(session, peer, max_transfer_bytes, jobs, Some(&lease))
+            handle_session(session, peer, max_transfer_bytes, jobs, Some(&lease), psk)
         }
         ClaimOutcome::Busy(candidate) => reject_busy_candidate(session, candidate),
         ClaimOutcome::Unavailable => Ok(ConnectionAction::Continue),
@@ -405,6 +421,7 @@ fn handle_session(
     max_transfer_bytes: u64,
     jobs: &JobManager,
     lease: Option<&ManagementLease>,
+    psk: Option<&str>,
 ) -> Result<ConnectionAction, ServiceError> {
     loop {
         let frame = match if lease.is_some() {
@@ -460,10 +477,11 @@ fn handle_session(
                 let result = serde_json::from_value::<AgentUpdatePrepareArgs>(request.arguments)
                     .map_err(|error| AgentError::invalid(error.to_string()))
                     .and_then(|args| {
-                        lifecycle::prepare_agent_update(
+                        lifecycle::prepare_agent_update_with_psk(
                             &args.expected_sha256,
                             max_transfer_bytes,
                             lifecycle::restart_args(),
+                            psk,
                         )
                     });
                 let (response, action, error) = match result {
@@ -1028,7 +1046,7 @@ mod tests {
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let candidate = manager.register_candidate(&stream).unwrap().unwrap();
-            handle_registered_connection(stream, candidate, DEFAULT_MAX_TRANSFER_BYTES, &jobs)
+            handle_registered_connection(stream, candidate, DEFAULT_MAX_TRANSFER_BYTES, &jobs, None)
         })
     }
 

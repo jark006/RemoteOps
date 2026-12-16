@@ -53,6 +53,7 @@ impl LifecycleState {
 
 pub struct RemoteClient {
     remote: SocketAddrV4,
+    psk: Vec<u8>,
     timeout: Duration,
     max_transfer_bytes: u64,
     session: Option<Session>,
@@ -69,8 +70,18 @@ pub struct RemoteClient {
 
 impl RemoteClient {
     pub fn new(remote: SocketAddrV4, timeout: Duration, max_transfer_bytes: u64) -> Self {
+        Self::with_psk(remote, timeout, max_transfer_bytes, BUILTIN_PSK.to_vec())
+    }
+
+    pub fn with_psk(
+        remote: SocketAddrV4,
+        timeout: Duration,
+        max_transfer_bytes: u64,
+        psk: Vec<u8>,
+    ) -> Self {
         Self {
             remote,
+            psk,
             timeout,
             max_transfer_bytes,
             session: None,
@@ -916,7 +927,7 @@ impl RemoteClient {
             options.connect_timeout = DEFAULT_CONNECT_TIMEOUT;
             let connection = Session::connect_until(
                 SocketAddr::V4(self.remote),
-                BUILTIN_PSK,
+                &self.psk,
                 options,
                 DEFAULT_MAX_CONTROL_BYTES,
                 deadline,

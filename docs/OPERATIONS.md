@@ -28,6 +28,7 @@ Agent：
 | --- | --- |
 | `--listen IP:PORT` | 默认 `0.0.0.0:8022`；改为回环地址可限制为本机/隧道访问 |
 | `--max-transfer-bytes N` | 单文件上限，默认 4,294,967,296 字节（4 GiB） |
+| `--psk SECRET` | 握手密钥，非空 UTF-8 字符串，默认使用公开的内置值 |
 | `--version` / `-v` | 查看版本并退出 |
 | `--self-check` | 返回可机器读取的版本、协议和目标信息并退出 |
 
@@ -39,9 +40,12 @@ proxy 参数放在 MCP 客户端的 args 中：
 | `--response-mode compact\|full` | 默认 compact，单次调用可覆盖 |
 | `--timeout-ms N` | 远端操作 I/O 超时，默认 310,000 ms；不是后台任务的运行期限 |
 | `--max-transfer-bytes N` | PC 端单文件上限，默认 4 GiB；仍受 Agent 一侧上限约束 |
+| `--psk SECRET` | 握手密钥，非空 UTF-8 字符串，默认使用公开的内置值 |
 | `--version` / `-v` | 查看版本并退出 |
 
 客户端自身还有工具调用超时。长时间上传、更新或 batch 时，应给客户端足够等待预算；调整 proxy I/O 超时不会自动修改客户端或具体命令的期限。
+
+两端必须使用同一个 PSK。`set_remote` 切换地址时沿用当前 proxy 的启动密钥。命令行密钥可能出现在进程列表和启动配置中，传输内容为明文。
 
 ## Linux：systemd 自启
 
@@ -57,6 +61,8 @@ journalctl -u remote-ops-agent.service -n 50 --no-pager
 ```
 
 按设备架构替换源文件名。修改监听地址或安装路径时修改单元并 daemon-reload。若已有 Agent 占用同一端口，先安排切换，避免两个实例竞争监听。
+
+由 systemd 启动时，在单元的 `ExecStart` 中追加 `--psk` 和密钥。自更新结束后，systemd 按该配置重新启动 Agent。
 
 自更新依赖单元保留以下配置：
 
@@ -112,7 +118,7 @@ agent_update {"local_path":"D:\\releases\\remote-ops-agent-arm64-linux","timeout
 | --- | --- |
 | refused / 连接被拒绝 | 在设备确认进程仍运行，检查监听 IP 和端口；`127.0.0.1` 只接受本机连接。 |
 | timeout / 连接超时 | 确认地址、路由、VPN、主机防火墙和云安全组；先查 Agent 端口，别直接重启设备。 |
-| 握手时被关闭 | 比对两端 `--version` / Agent `--self-check`，确认协议配套；旧协议不会自动降级。 |
+| 握手时被关闭 | 核对双方 PSK，再比对两端 `--version` / Agent `--self-check` 确认协议配套。 |
 | cached 但调用失败 | 先 remote_probe；必要时对相同地址 set_remote 丢弃缓存，再主动探测。请求已经发出的命令先确认实际状态。 |
 | manager_busy | 另一管理连接正在执行请求；等待其结束，不中断或排队已有操作。 |
 | unsupported | 查 environment、Agent 能力和参数；Windows 的 chmod/Unix mode/发布事务、macOS 的 reboot 不支持。 |

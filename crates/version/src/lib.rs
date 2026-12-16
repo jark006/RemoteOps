@@ -10,10 +10,19 @@ pub fn artifact_metadata() -> &'static str {
     env!("REMOTE_OPS_ARTIFACT_METADATA")
 }
 
-/// Whether any argument requests the version (equivalent to `--version`/`-v`).
+/// Whether an argument requests the version, skipping the value of `--psk`.
 pub fn requests_version(args: impl IntoIterator<Item = String>) -> bool {
-    args.into_iter()
-        .any(|argument| argument == "--version" || argument == "-v")
+    let mut args = args.into_iter();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--version" | "-v" => return true,
+            "--psk" => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Renders the single version line, e.g.
@@ -57,6 +66,16 @@ mod tests {
         assert!(!requests_version([
             "--listen".to_string(),
             "0.0.0.0:8022".to_string()
+        ]));
+        assert!(!requests_version([
+            "--psk".to_string(),
+            "--version".to_string()
+        ]));
+        assert!(!requests_version(["--psk".to_string(), "-v".to_string()]));
+        assert!(requests_version([
+            "--psk".to_string(),
+            "secret".to_string(),
+            "--version".to_string()
         ]));
     }
 

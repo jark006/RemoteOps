@@ -22,9 +22,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--proxy", type=Path, required=True)
+    parser.add_argument("--psk", help="Test with a custom PSK on both binaries")
     parser.add_argument("--systemd", action="store_true", help="Linux root: create an isolated transient test unit with the recommended policy")
     parser.add_argument("--defer-reap", action="store_true", help="Linux: leave the old Agent as a zombie until the update completes")
     args = parser.parse_args()
+    if args.psk in ("", "JARK006_PSK"):
+        parser.error("--psk requires a non-empty test value distinct from the built-in PSK")
+    psk_args = ["--psk", args.psk] if args.psk is not None else []
     source = args.agent.resolve(strict=True)
     proxy_binary = args.proxy.resolve(strict=True)
     if args.systemd and (os.name == "nt" or os.geteuid() != 0):
@@ -42,7 +46,7 @@ def main():
             port = listener.getsockname()[1]
         with tempfile.TemporaryFile() as log:
             unit = f"remote-ops-update-fixture-{os.getpid()}.service" if args.systemd else None
-            command = [str(agent_path), "--listen", f"127.0.0.1:{port}"]
+            command = [str(agent_path), "--listen", f"127.0.0.1:{port}", *psk_args]
             old = None
             if unit:
                 subprocess.run(["systemd-run", "--unit", unit, "--collect", "--property=KillMode=process", "--property=Restart=on-failure", *command], check=True, capture_output=True, timeout=10)
@@ -55,7 +59,8 @@ def main():
             reaper = threading.Thread(target=old.wait, daemon=True) if old and not args.defer_reap else None
             if reaper:
                 reaper.start()
-            proxy = subprocess.Popen([str(proxy_binary), "--remote", f"127.0.0.1:{port}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+            proxy_command = [str(proxy_binary), "--remote", f"127.0.0.1:{port}"]
+            proxy = subprocess.Popen([*proxy_command, *psk_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
             current_pid = old_pid
             request_id = 0
             def call(name, arguments):
@@ -79,6 +84,16 @@ def main():
                             raise RuntimeError(log.read().decode(errors="replace"))
                         time.sleep(0.05)
                 before = call("agent_info", {"response_mode": "full"})
+                cases = []
+                if psk_args:
+                    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remote_probe", "arguments": {"timeout_ms": 1000}}}
+                    for rejected_psk in ([], ["--psk", args.psk + "-wrong"]):
+                        rejected = subprocess.run([*proxy_command, *rejected_psk], input=json.dumps(request) + "\n", text=True, encoding="utf-8", capture_output=True, timeout=5, check=True)
+                        probe = json.loads(rejected.stdout)["result"]["structuredContent"]
+                        assert probe["reachable"] is False, probe
+                        assert probe["error"]["request_started"] is False, probe
+                        assert "authentication failed" in probe["error"]["message"], probe
+                    cases.append("default-and-wrong-psk-rejected")
                 success = call("agent_update", {"local_path": str(candidate), "timeout_ms": 20000, "poll_interval_ms": 100, "probe_timeout_ms": 1000})
                 current_pid = success["current_agent"]["runtime"]["pid"]
                 assert success["status"] == "updated", success
@@ -86,7 +101,7 @@ def main():
                 assert success["update_receipt"]["previous_instance_id"] == before["runtime"]["instance_id"]
                 assert current_pid != old_pid
                 assert hashlib.sha256(agent_path.read_bytes()).hexdigest() == hashlib.sha256(source.read_bytes()).hexdigest()
-                cases = ["updated-identical-binary"]
+                cases.append("updated-identical-binary")
                 if args.defer_reap:
                     state = Path(f"/proc/{old_pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
                     assert state == "Z", state

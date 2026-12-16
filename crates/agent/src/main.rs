@@ -2,13 +2,14 @@ use std::env;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 
-use remote_ops_agent::service::serve;
+use remote_ops_agent::service::serve_with_psk;
 use remote_ops_agent::tools::lifecycle;
 use remote_ops_protocol::DEFAULT_MAX_TRANSFER_BYTES;
 use remote_ops_version::{requests_version, version_text};
 
 struct Config {
     listen: String,
+    psk: Option<String>,
     max_transfer_bytes: u64,
     update_health_file: Option<PathBuf>,
     cleanup_update_helper: Option<PathBuf>,
@@ -21,11 +22,15 @@ fn main() {
         return;
     }
     if arguments.first().map(String::as_str) == Some("--update-helper") {
-        if arguments.len() != 2 {
-            eprintln!("--update-helper requires exactly one manifest path");
+        if !(2..=3).contains(&arguments.len()) {
+            eprintln!("--update-helper requires a manifest path and accepts an optional PSK");
             std::process::exit(2);
         }
-        if let Err(error) = lifecycle::run_update_helper(PathBuf::from(&arguments[1]).as_path()) {
+        let manifest_path = PathBuf::from(&arguments[1]);
+        if let Err(error) = lifecycle::run_update_helper_with_psk(
+            &manifest_path,
+            arguments.get(2).map(String::as_str),
+        ) {
             eprintln!("agent update failed: {error}");
             std::process::exit(1);
         }
@@ -66,7 +71,7 @@ fn main() {
     if let Some(path) = config.cleanup_update_helper.clone() {
         lifecycle::schedule_cleanup(vec![path]);
     }
-    if let Err(error) = serve(listener, config.max_transfer_bytes) {
+    if let Err(error) = serve_with_psk(listener, config.max_transfer_bytes, config.psk) {
         eprintln!("agent service failed: {error}");
         std::process::exit(1);
     }
@@ -117,6 +122,7 @@ where
 
 fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
     let mut listen = "0.0.0.0:8022".to_string();
+    let mut psk = None;
     let mut max_transfer_bytes = DEFAULT_MAX_TRANSFER_BYTES;
     let mut update_health_file = None;
     let mut cleanup_update_helper = None;
@@ -136,6 +142,10 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, Str
                     "--max-transfer-bytes",
                 )?
             }
+            "--psk" => {
+                psk = Some(args.next().filter(|value| !value.is_empty())
+                    .ok_or("--psk requires a non-empty value")?);
+            }
             "--update-health-file" => {
                 update_health_file =
                     Some(PathBuf::from(args.next().ok_or_else(|| {
@@ -149,7 +159,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, Str
                     })?));
             }
             "--help" | "-h" => return Err(
-                "usage: remote-ops-agent [--listen 0.0.0.0:8022] [--max-transfer-bytes 4294967296] [--version]"
+                "usage: remote-ops-agent [--listen 0.0.0.0:8022] [--max-transfer-bytes 4294967296] [--psk SECRET] [--version]"
                     .to_string(),
             ),
             _ => return Err(format!("unknown argument: {arg}")),
@@ -160,6 +170,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Config, Str
     }
     Ok(Config {
         listen,
+        psk,
         max_transfer_bytes,
         update_health_file,
         cleanup_update_helper,
@@ -185,8 +196,19 @@ mod tests {
         let config = args(&[]).unwrap();
         assert_eq!(config.listen, "0.0.0.0:8022");
         assert_eq!(config.max_transfer_bytes, DEFAULT_MAX_TRANSFER_BYTES);
+        assert!(config.psk.is_none());
         assert!(config.update_health_file.is_none());
         assert!(config.cleanup_update_helper.is_none());
+    }
+
+    #[test]
+    fn psk_accepts_nonempty_utf8() {
+        assert_eq!(
+            args(&["--psk", "测试 密钥"]).unwrap().psk.as_deref(),
+            Some("测试 密钥")
+        );
+        assert!(args(&["--psk"]).is_err());
+        assert!(args(&["--psk", ""]).is_err());
     }
 
     #[test]
