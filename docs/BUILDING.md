@@ -88,9 +88,9 @@ python3 tools/verify_embedded_environment.py \
 
 ## 发布构建
 
-唯一目标矩阵是 [targets/releases.json](../targets/releases.json)：11 个目标、21 个程序，MIPS 仅 Agent。版本取自 workspace；`buildAll.ps1` 是 Python 构建器的 PowerShell 包装，不维护另一套目标或版本。
+唯一目标矩阵是 [targets/releases.json](../targets/releases.json)：11 个目标、21 个程序，MIPS 仅 Agent。版本取自 workspace；`buildAll.ps1` 和 `buildAll.sh` 分别是 Python 构建器的 PowerShell 与 POSIX sh 包装，不维护另一套目标或版本。
 
-准备 Rust、Python 3.9+、Zig 和 cargo-zigbuild；PowerShell 包装脚本需 7.2+。普通目标安装与所选工具链匹配的 rust-std，例如：
+准备 Rust、Python 3.9+、Zig 和 cargo-zigbuild；PowerShell 包装脚本需 7.2+，`buildAll.sh` 可在 macOS 与 Ubuntu 的 sh/bash/zsh 下运行。普通目标安装与所选工具链匹配的 rust-std，例如：
 
 ```sh
 cargo install --locked cargo-zigbuild
@@ -123,7 +123,16 @@ pwsh -File ./buildAll.ps1 -Toolchain stable
 ./buildAll.ps1 -Target aarch64-apple-darwin,x86_64-unknown-linux-musl -Toolchain stable -Output Releases/test-build
 ```
 
-要直接交付到 Releases 根目录，先将整个旧 Releases 移到 `target/validation/` 下唯一命名的备份，确认源/目标绝对路径，再用 `-Output Releases` 或 `--output Releases`。已有目录不会覆盖，也不逐项混入旧文件；构建失败检查日志后重试全新输出。
+macOS / Linux（sh/bash/zsh）：
+
+```sh
+./buildAll.sh --toolchain stable
+./buildAll.sh --target aarch64-apple-darwin,x86_64-unknown-linux-musl \
+  --toolchain stable --output Releases/test-build
+./buildAll.sh --native --target aarch64-apple-darwin --output Releases/native-mac
+```
+
+`--target` 可重复指定，也可用逗号分隔。要直接交付到 Releases 根目录，先将整个旧 Releases 移到 `target/validation/` 下唯一命名的备份，确认源/目标绝对路径，再用 `-Output Releases` 或 `--output Releases`。已有目录不会覆盖，也不逐项混入旧文件；构建失败检查日志后重试全新输出。
 
 ### MIPS 专用规则
 
