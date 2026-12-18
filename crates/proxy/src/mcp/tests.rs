@@ -37,7 +37,7 @@ fn valid_arguments(tool: Tool) -> Value {
         Tool::UploadFile | Tool::DownloadFile => {
             json!({"local_path":"local.bin","remote_path":"remote.bin"})
         }
-        Tool::SetRemote => json!({"port":9999}),
+        Tool::SetRemote => json!({"ip":"127.0.0.1","port":9999}),
         Tool::AgentUpdate => json!({"local_path":"candidate.bin"}),
         Tool::Batch => json!({"calls":[{"tool":"remote_status"}]}),
         Tool::Pids
@@ -220,7 +220,9 @@ fn response_modes_are_validated_before_mutation_or_batch_execution() {
     ] {
         let response = call_tool(
             json!(1),
-            Some(&json!({"name":"set_remote","arguments":{"port":9000,"response_mode":mode}})),
+            Some(
+                &json!({"name":"set_remote","arguments":{"ip":"127.0.0.1","port":9000,"response_mode":mode}}),
+            ),
             &mut client,
         );
         assert_eq!(response["error"]["code"], -32602);
@@ -445,12 +447,17 @@ fn exposes_compatible_tools_plus_transfers() {
         .find(|tool| tool["name"] == "set_remote")
         .unwrap();
     assert_eq!(setter["inputSchema"]["properties"]["ip"]["format"], "ipv4");
-    assert_eq!(setter["inputSchema"]["required"], json!([]));
+    assert_eq!(setter["inputSchema"]["required"], json!(["ip", "port"]));
+    assert_eq!(setter["inputSchema"]["properties"]["psk"]["minLength"], 1);
+    assert_eq!(
+        setter["inputSchema"]["properties"]["psk"]["maxLength"],
+        crate::client::MAX_PSK_BYTES
+    );
     assert!(
         setter["description"]
             .as_str()
             .unwrap()
-            .contains("at least one must be provided")
+            .contains("ip and port are required")
     );
     assert_eq!(setter["annotations"]["destructiveHint"], true);
     let patch = tools
@@ -515,33 +522,56 @@ fn local_remote_tools_validate_and_update_without_connecting() {
         &mut client,
     );
     assert_eq!(status["result"]["structuredContent"]["connected"], false);
+    assert_eq!(status["result"]["structuredContent"]["custom_psk"], false);
+    assert_eq!(status["result"]["structuredContent"]["psk_fallback"], false);
 
     let updated = call_tool(
         json!(2),
-        Some(&json!({"name":"set_remote","arguments":{"port":9000}})),
+        Some(
+            &json!({"name":"set_remote","arguments":{"ip":"127.0.0.1","port":9000,"psk":"测试 密钥"}}),
+        ),
         &mut client,
     );
     assert_eq!(
         updated["result"]["structuredContent"]["address"],
         "127.0.0.1:9000"
     );
+    assert_eq!(updated["result"]["structuredContent"]["custom_psk"], true);
+    assert_eq!(
+        updated["result"]["structuredContent"]["psk_fallback"],
+        false
+    );
     let updated = call_tool(
         json!(3),
-        Some(&json!({"name":"set_remote","arguments":{"ip":"127.0.0.2"}})),
+        Some(&json!({"name":"set_remote","arguments":{"ip":"127.0.0.2","port":9000}})),
         &mut client,
     );
     assert_eq!(
         updated["result"]["structuredContent"]["address"],
         "127.0.0.2:9000"
     );
+    assert_eq!(updated["result"]["structuredContent"]["custom_psk"], false);
+    assert_eq!(
+        updated["result"]["structuredContent"]["psk_fallback"],
+        false
+    );
 
-    for arguments in [json!({}), json!({"ip":"localhost"}), json!({"port":0})] {
+    for arguments in [
+        json!({}),
+        json!({"ip":"127.0.0.2"}),
+        json!({"port":9000}),
+        json!({"ip":"localhost","port":9000}),
+        json!({"ip":"127.0.0.2","port":0}),
+        json!({"ip":"127.0.0.2","port":9000,"psk":""}),
+        json!({"ip":"127.0.0.2","port":9000,"psk":"has\u{0}nul"}),
+        json!({"ip":"127.0.0.2","port":9000,"psk":"x".repeat(crate::client::MAX_PSK_BYTES + 1)}),
+    ] {
         let response = call_tool(
             json!(4),
             Some(&json!({"name":"set_remote","arguments":arguments})),
             &mut client,
         );
-        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["error"]["code"], -32602, "accepted {arguments}");
     }
 }
 

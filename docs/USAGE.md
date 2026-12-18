@@ -15,7 +15,7 @@ remote_probe {"timeout_ms":5000}
 environment {}
 ```
 
-`set_remote` 只改变当前 proxy 进程，且总会丢弃缓存会话，即使地址没有变化。新会话应重新确认目标；不要依赖上一个会话曾设定的 IP。
+`set_remote` 必须同时提供 `ip` 和 `port`，可选提供绑定到该 `ip:port` 的 `psk`（不传则使用默认 `JARK006_PSK`）。该设置只在当前 proxy 进程内存中有效、不持久化，且总会丢弃缓存会话（即使地址没有变化）。若自定义 `psk` 认证失败，proxy 会自动回退默认 `JARK006_PSK` 重试并在成功后就地降级，可通过 `custom_psk` 与 `psk_fallback` 确认实际状态。新会话应重新确认目标；不要依赖上一个会话曾设定的 IP 或密钥。
 
 ## 按任务选择工具
 

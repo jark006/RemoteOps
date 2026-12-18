@@ -51,9 +51,40 @@ impl LifecycleState {
     }
 }
 
+pub const MAX_PSK_BYTES: usize = 4 * 1024;
+
+pub fn validate_psk_input(psk: &str) -> Result<(), ClientError> {
+    if psk.is_empty() {
+        return Err(ClientError::local(
+            "invalid_params",
+            "psk must not be empty",
+        ));
+    }
+    if psk.len() > MAX_PSK_BYTES {
+        return Err(ClientError::local(
+            "invalid_params",
+            format!("psk exceeds {MAX_PSK_BYTES} bytes"),
+        ));
+    }
+    if psk.contains('\0') {
+        return Err(ClientError::local(
+            "invalid_params",
+            "psk must not contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct BoundPsk {
+    remote: SocketAddrV4,
+    secret: Vec<u8>,
+}
+
 pub struct RemoteClient {
     remote: SocketAddrV4,
-    psk: Vec<u8>,
+    bound_psk: Option<BoundPsk>,
+    psk_fallback: bool,
     timeout: Duration,
     max_transfer_bytes: u64,
     session: Option<Session>,
@@ -70,18 +101,10 @@ pub struct RemoteClient {
 
 impl RemoteClient {
     pub fn new(remote: SocketAddrV4, timeout: Duration, max_transfer_bytes: u64) -> Self {
-        Self::with_psk(remote, timeout, max_transfer_bytes, BUILTIN_PSK.to_vec())
-    }
-
-    pub fn with_psk(
-        remote: SocketAddrV4,
-        timeout: Duration,
-        max_transfer_bytes: u64,
-        psk: Vec<u8>,
-    ) -> Self {
         Self {
             remote,
-            psk,
+            bound_psk: None,
+            psk_fallback: false,
             timeout,
             max_transfer_bytes,
             session: None,
@@ -97,6 +120,13 @@ impl RemoteClient {
         }
     }
 
+    fn active_custom_psk(&self) -> Option<&[u8]> {
+        self.bound_psk
+            .as_ref()
+            .filter(|bound| bound.remote == self.remote)
+            .map(|bound| bound.secret.as_slice())
+    }
+
     pub fn remote_status(&self) -> Value {
         json!({
             "ip": self.remote.ip().to_string(),
@@ -105,6 +135,8 @@ impl RemoteClient {
             "connected": self.session.is_some(),
             "connection_state": if self.session.is_some() { "cached" } else { "disconnected" },
             "lifecycle_state": self.lifecycle_state.name(),
+            "custom_psk": self.active_custom_psk().is_some(),
+            "psk_fallback": self.psk_fallback,
             "last_success_at_ms": self.last_success_at_ms,
             "last_error": self.last_error,
             "last_probe": self.last_probe,
@@ -114,27 +146,29 @@ impl RemoteClient {
 
     pub fn set_remote(
         &mut self,
-        ip: Option<Ipv4Addr>,
-        port: Option<u16>,
+        ip: Ipv4Addr,
+        port: u16,
+        psk: Option<String>,
     ) -> Result<Value, ClientError> {
-        if ip.is_none() && port.is_none() {
-            return Err(ClientError::local(
-                "invalid_params",
-                "at least one of ip or port must be provided",
-            ));
-        }
-        if port == Some(0) {
+        if port == 0 {
             return Err(ClientError::local(
                 "invalid_params",
                 "port must be in range 1..=65535",
             ));
         }
-        let remote = SocketAddrV4::new(
-            ip.unwrap_or(*self.remote.ip()),
-            port.unwrap_or(self.remote.port()),
-        );
+        if let Some(secret) = psk.as_deref() {
+            validate_psk_input(secret)?;
+        }
+        let remote = SocketAddrV4::new(ip, port);
         let address_changed = remote != self.remote;
         self.remote = remote;
+        self.bound_psk = psk
+            .filter(|secret| secret.as_bytes() != BUILTIN_PSK)
+            .map(|secret| BoundPsk {
+                remote,
+                secret: secret.into_bytes(),
+            });
+        self.psk_fallback = false;
         // Re-pointing always drops the cached session so the next operation dials
         // a fresh connection. This is the deterministic recovery lever for a
         // wedged or half-open session, so it must not depend on the address
@@ -840,6 +874,8 @@ impl RemoteClient {
                     "latency_ms": latency_ms,
                     "probed_at_ms": probed_at_ms,
                     "lifecycle_state": self.lifecycle_state.name(),
+                    "custom_psk": self.active_custom_psk().is_some(),
+                    "psk_fallback": self.psk_fallback,
                     "agent_info": agent_info,
                     "error": null
                 })
@@ -857,6 +893,8 @@ impl RemoteClient {
                     "latency_ms": latency_ms,
                     "probed_at_ms": probed_at_ms,
                     "lifecycle_state": self.lifecycle_state.name(),
+                    "custom_psk": self.active_custom_psk().is_some(),
+                    "psk_fallback": self.psk_fallback,
                     "agent_info": null,
                     "error": error_value
                 })
@@ -925,14 +963,50 @@ impl RemoteClient {
         if self.session.is_none() {
             let mut options = SessionOptions::proxy(self.timeout);
             options.connect_timeout = DEFAULT_CONNECT_TIMEOUT;
-            let connection = Session::connect_until(
-                SocketAddr::V4(self.remote),
-                &self.psk,
-                options,
-                DEFAULT_MAX_CONTROL_BYTES,
-                deadline,
-            )
-            .map_err(connection_error);
+            let address = SocketAddr::V4(self.remote);
+            let custom_psk = self.active_custom_psk().map(|secret| secret.to_vec());
+            let connection = match custom_psk {
+                None => Session::connect_until(
+                    address,
+                    BUILTIN_PSK,
+                    options,
+                    DEFAULT_MAX_CONTROL_BYTES,
+                    deadline,
+                )
+                .map_err(connection_error),
+                Some(secret) => match Session::connect_until(
+                    address,
+                    &secret,
+                    options,
+                    DEFAULT_MAX_CONTROL_BYTES,
+                    deadline,
+                ) {
+                    Ok(session) => {
+                        self.psk_fallback = false;
+                        Ok(session)
+                    }
+                    Err(remote_ops_protocol::ProtocolError::Authentication) => {
+                        match Session::connect_until(
+                            address,
+                            BUILTIN_PSK,
+                            options,
+                            DEFAULT_MAX_CONTROL_BYTES,
+                            deadline,
+                        ) {
+                            Ok(session) => {
+                                self.bound_psk = None;
+                                self.psk_fallback = true;
+                                Ok(session)
+                            }
+                            Err(fallback_error) => {
+                                self.psk_fallback = false;
+                                Err(fallback_connection_error(fallback_error))
+                            }
+                        }
+                    }
+                    Err(error) => Err(connection_error(error)),
+                },
+            };
             match connection {
                 Ok(session) => self.session = Some(session),
                 Err(error) => {
@@ -1173,6 +1247,18 @@ fn connection_error(error: remote_ops_protocol::ProtocolError) -> ClientError {
         format!("could not establish remote connection; request was not sent: {error}"),
         false,
     )
+}
+
+fn fallback_connection_error(error: remote_ops_protocol::ProtocolError) -> ClientError {
+    let message = match error {
+        remote_ops_protocol::ProtocolError::Authentication => {
+            "could not establish remote connection; request was not sent: authentication failed with configured PSK and fallback default PSK".to_string()
+        }
+        other => format!(
+            "could not establish remote connection; request was not sent: authentication failed with configured PSK, and fallback to default PSK failed: {other}"
+        ),
+    };
+    ClientError::transport("connection_unavailable", message, false)
 }
 
 fn health_check_error(error: remote_ops_protocol::ProtocolError) -> ClientError {
@@ -1758,7 +1844,7 @@ mod tests {
         assert_eq!(client.remote_status()["connection_state"], "cached");
 
         let status = client
-            .set_remote(Some(*address.ip()), Some(address.port()))
+            .set_remote(*address.ip(), address.port(), None)
             .unwrap();
         assert_eq!(status["connection_state"], "disconnected");
         assert!(!status["connected"].as_bool().unwrap());
@@ -1766,6 +1852,226 @@ mod tests {
         // orchestration and instance-change detection keep working.
         assert_eq!(status["agent_info"]["runtime"]["instance_id"], "instance-1");
         assert!(status["last_success_at_ms"].as_u64().is_some());
+        server.join().unwrap();
+    }
+
+    fn ipv4_addr(listener: &TcpListener) -> SocketAddrV4 {
+        match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!("bound an IPv4 listener"),
+        }
+    }
+
+    #[test]
+    fn custom_psk_is_bound_to_remote_address_and_omitting_it_uses_builtin_psk() {
+        let first_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_addr = ipv4_addr(&first_listener);
+        let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_addr = ipv4_addr(&second_listener);
+
+        let first_server = thread::spawn(move || {
+            let (stream, _) = first_listener.accept().unwrap();
+            let mut custom = Session::accept(
+                stream,
+                b"secret-for-first",
+                SessionOptions::agent(),
+                DEFAULT_MAX_CONTROL_BYTES,
+            )
+            .unwrap();
+            answer_ping(&mut custom, "first-custom");
+        });
+        let second_server = thread::spawn(move || {
+            let mut default_session = accept_session(&second_listener);
+            answer_ping(&mut default_session, "second-default");
+        });
+
+        let mut client = RemoteClient::new(
+            first_addr,
+            Duration::from_secs(2),
+            DEFAULT_MAX_TRANSFER_BYTES,
+        );
+        let configured = client
+            .set_remote(
+                *first_addr.ip(),
+                first_addr.port(),
+                Some("secret-for-first".into()),
+            )
+            .unwrap();
+        assert_eq!(configured["custom_psk"], true);
+        assert_eq!(configured["psk_fallback"], false);
+        let probe = client.remote_probe(1_000);
+        assert_eq!(probe["reachable"], true, "{probe}");
+        assert_eq!(probe["custom_psk"], true);
+        assert_eq!(probe["psk_fallback"], false);
+        assert_eq!(
+            probe["agent_info"]["runtime"]["instance_id"],
+            "first-custom"
+        );
+
+        // Switching to a different port without psk drops the custom PSK binding
+        // and connects directly with the built-in default PSK.
+        let switched = client
+            .set_remote(*second_addr.ip(), second_addr.port(), None)
+            .unwrap();
+        assert_eq!(switched["custom_psk"], false);
+        assert_eq!(switched["psk_fallback"], false);
+        let probe = client.remote_probe(1_000);
+        assert_eq!(probe["reachable"], true, "{probe}");
+        assert_eq!(probe["custom_psk"], false);
+        assert_eq!(probe["psk_fallback"], false);
+        assert_eq!(
+            probe["agent_info"]["runtime"]["instance_id"],
+            "second-default"
+        );
+
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+    }
+
+    #[test]
+    fn custom_psk_auth_failure_falls_back_to_builtin_and_downgrades_in_place() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ipv4_addr(&listener);
+        let server = thread::spawn(move || {
+            // 1. First connection uses the custom PSK and fails authentication.
+            let (first_stream, _) = listener.accept().unwrap();
+            assert!(
+                Session::accept(
+                    first_stream,
+                    BUILTIN_PSK,
+                    SessionOptions::agent(),
+                    DEFAULT_MAX_CONTROL_BYTES,
+                )
+                .is_err()
+            );
+            // 2. Fallback connection succeeds with BUILTIN_PSK.
+            let mut second = accept_session(&listener);
+            answer_ping(&mut second, "builtin-agent");
+            // Drop the cached connection so the next probe must reconnect.
+            let _ = second.receive();
+            drop(second);
+            // 3. Reconnect after in-place downgrade goes straight to BUILTIN_PSK
+            //    without another failed custom-PSK attempt.
+            let mut third = accept_session(&listener);
+            answer_ping(&mut third, "builtin-agent");
+        });
+
+        let mut client =
+            RemoteClient::new(address, Duration::from_secs(2), DEFAULT_MAX_TRANSFER_BYTES);
+        let configured = client
+            .set_remote(*address.ip(), address.port(), Some("wrong-secret".into()))
+            .unwrap();
+        assert_eq!(configured["custom_psk"], true);
+        assert_eq!(configured["psk_fallback"], false);
+
+        let probe = client.remote_probe(1_000);
+        assert_eq!(probe["reachable"], true, "{probe}");
+        assert_eq!(probe["custom_psk"], false);
+        assert_eq!(probe["psk_fallback"], true);
+        assert_eq!(client.remote_status()["custom_psk"], false);
+        assert_eq!(client.remote_status()["psk_fallback"], true);
+
+        let reconnected = client.remote_probe(1_000);
+        assert_eq!(reconnected["reachable"], true, "{reconnected}");
+        assert_eq!(reconnected["connection_reused"], false);
+        assert_eq!(reconnected["custom_psk"], false);
+        assert_eq!(reconnected["psk_fallback"], true);
+
+        // Re-running set_remote clears the fallback marker.
+        let reset = client
+            .set_remote(*address.ip(), address.port(), None)
+            .unwrap();
+        assert_eq!(reset["custom_psk"], false);
+        assert_eq!(reset["psk_fallback"], false);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn custom_psk_and_fallback_both_failing_reports_error_and_keeps_custom_psk() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ipv4_addr(&listener);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                assert!(
+                    Session::accept(
+                        stream,
+                        b"agent-only-secret",
+                        SessionOptions::agent(),
+                        DEFAULT_MAX_CONTROL_BYTES,
+                    )
+                    .is_err()
+                );
+            }
+        });
+
+        let mut client =
+            RemoteClient::new(address, Duration::from_secs(2), DEFAULT_MAX_TRANSFER_BYTES);
+        client
+            .set_remote(*address.ip(), address.port(), Some("wrong-secret".into()))
+            .unwrap();
+        let probe = client.remote_probe(1_000);
+        assert_eq!(probe["reachable"], false, "{probe}");
+        assert_eq!(probe["custom_psk"], true);
+        assert_eq!(probe["psk_fallback"], false);
+        assert!(
+            probe["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("authentication failed with configured PSK and fallback default PSK"),
+            "{probe}"
+        );
+        assert_eq!(client.remote_status()["custom_psk"], true);
+        assert_eq!(client.remote_status()["psk_fallback"], false);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn builtin_psk_value_does_not_retry_twice_on_authentication_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ipv4_addr(&listener);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            assert!(
+                Session::accept(
+                    stream,
+                    b"agent-only-secret",
+                    SessionOptions::agent(),
+                    DEFAULT_MAX_CONTROL_BYTES,
+                )
+                .is_err()
+            );
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+
+        let mut client =
+            RemoteClient::new(address, Duration::from_secs(2), DEFAULT_MAX_TRANSFER_BYTES);
+        let status = client
+            .set_remote(
+                *address.ip(),
+                address.port(),
+                Some(std::str::from_utf8(BUILTIN_PSK).unwrap().into()),
+            )
+            .unwrap();
+        assert_eq!(status["custom_psk"], false);
+        assert_eq!(status["psk_fallback"], false);
+
+        let probe = client.remote_probe(1_000);
+        assert_eq!(probe["reachable"], false, "{probe}");
+        assert_eq!(probe["custom_psk"], false);
+        assert_eq!(probe["psk_fallback"], false);
+        assert!(
+            probe["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("authentication failed"),
+            "{probe}"
+        );
         server.join().unwrap();
     }
 }

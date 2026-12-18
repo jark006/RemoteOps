@@ -222,8 +222,9 @@ pub(super) struct EmptyArgs {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetRemoteArgs {
-    pub(super) ip: Option<Ipv4Addr>,
-    pub(super) port: Option<u16>,
+    pub(super) ip: Ipv4Addr,
+    pub(super) port: u16,
+    pub(super) psk: Option<String>,
 }
 
 #[derive(Deserialize)]

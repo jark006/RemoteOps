@@ -4,7 +4,7 @@
 
 你的电脑运行 `remote-ops-proxy`，AI 客户端通过 MCP 调用它；被控设备运行 `remote-ops-agent`。两端可以使用不同的操作系统。
 
-Agent 具有启动它的账号权限。请通过可信内网、VPN 或受保护的隧道连接。协议数据以明文传输，双方可用 `--psk` 配置同一密钥来验证握手。需要命令执行、重启或系统目录写入时，请先明确授权范围。
+Agent 具有启动它的账号权限。请通过可信内网、VPN 或受保护的隧道连接。协议数据以明文传输，Agent 可按需用 `--psk` 设置自定义密钥，proxy 在运行期通过 `set_remote` 临时传入对应密钥以验证握手。需要命令执行、重启或系统目录写入时，请先明确授权范围。
 
 ## 1. 下载两端程序
 
@@ -69,7 +69,7 @@ Claude Code 等接受 `mcpServers` 配置的客户端可使用：
 
 配置文件位置和加载方式由客户端决定。保存后重新加载 MCP 服务或重启客户端。客户端会启动 proxy；不必先在终端手动运行它。不要把设备上的 Agent 路径填入 `command`。
 
-使用自定义密钥时，在 Agent 启动命令追加 `--psk 'REPLACE_WITH_YOUR_PSK'`，并在 proxy 的 `args` 末尾追加 `"--psk", "REPLACE_WITH_YOUR_PSK"`。省略该参数时使用公开的内置值。详见[启动选项](docs/OPERATIONS.md#启动选项)。
+使用自定义密钥时，在 Agent 启动命令追加 `--psk 'REPLACE_WITH_YOUR_PSK'`；proxy 不通过启动参数持久化密钥，在会话中调用 `set_remote` 同时传入目标 `ip`、`port` 和 `psk` 即可在当前运行期生效（省略 `psk` 时使用公开内置值）。详见[启动选项](docs/OPERATIONS.md#启动选项)。
 
 ## 4. 开始使用
 
@@ -94,7 +94,7 @@ Claude Code 等接受 `mcpServers` 配置的客户端可使用：
 | 客户端找不到工具 | proxy 路径、执行权限、MCP 服务是否重新加载 |
 | 连接被拒绝 | Agent 是否启动、实际监听地址和端口 |
 | 连接超时 | IP、路由、主机防火墙、云安全组；SSH 正常不代表 8022 已放行 |
-| 能连端口但握手失败 | 检查两端的 `--psk` 是否一致、协议版本是否配套；旧版升级见[迁移指南](docs/MIGRATING_V2.md) |
+| 能连端口但握手失败 | 检查 Agent 的 `--psk` 与本次 `set_remote` 传入的 `psk` 是否一致、协议版本是否配套；旧版升级见[迁移指南](docs/MIGRATING_V2.md) |
 | shell 或工具不可用 | 让 AI 先读取 `environment`，选择设备实际支持的解释器 |
 | 命令超时或中途断线 | 先确认远端实际状态，再决定下一步；不要直接重跑有副作用的命令 |
 

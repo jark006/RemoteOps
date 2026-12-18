@@ -79,10 +79,11 @@ pub(super) fn prepare(tool: Tool, arguments: Value) -> Result<PreparedCall, Clie
         }
         Tool::SetRemote => {
             let args: SetRemoteArgs = decode_transfer(&arguments)?;
-            if (args.ip.is_none() && args.port.is_none()) || args.port == Some(0) {
-                return invalid_params(
-                    "at least one of ip or port must be provided; port must be in range 1..=65535",
-                );
+            if args.port == 0 {
+                return invalid_params("port must be in range 1..=65535");
+            }
+            if let Some(psk) = args.psk.as_deref() {
+                crate::client::validate_psk_input(psk)?;
             }
             Action::SetRemote(args)
         }
@@ -148,7 +149,7 @@ impl PreparedCall {
             ),
             Action::Deploy(args) => deployment::deploy_release(client, (*args).into_options()),
             Action::Status => Ok(client.remote_status()),
-            Action::SetRemote(args) => client.set_remote(args.ip, args.port),
+            Action::SetRemote(args) => client.set_remote(args.ip, args.port, args.psk),
             Action::Probe(args) => Ok(client.remote_probe(args.timeout_ms)),
             Action::Wait(args) => Ok(client.wait_remote(
                 args.wait_for.as_deref(),

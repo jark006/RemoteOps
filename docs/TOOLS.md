@@ -55,10 +55,10 @@ read_text/read_file_lines/tail_text 的正文位于文本 content，structuredCo
 | `environment` | 无必填参数 | 不运行诊断命令，发现实际 shell、native 选择、PID 1、服务管理程序、cwd 和执行能力；区分“检测到文件”和“执行验证”。 |
 | `upload_file` | `local_path`, `remote_path`, `overwrite?`, `mode?`, `resume?` | 从 proxy 所在 PC 上传一个普通文件，可设置 Unix mode 并校验续传。 |
 | `download_file` | `remote_path`, `local_path`, `overwrite?`, `resume?` | 下载一个普通文件到 proxy 所在 PC，可校验续传。 |
-| `remote_status` | 无 | 被动查询地址、缓存连接、生命周期状态，以及最近一次成功、错误、探测和 Agent 信息，不主动连接。 |
-| `set_remote` | `ip?`, `port?` | 动态设置远端 IPv4 或端口；至少提供一项，未提供部分保持不变。总是丢弃缓存会话（即使地址未变化），使下一次调用重新建立连接。 |
+| `remote_status` | 无 | 被动查询地址、缓存连接、生命周期状态、`custom_psk`/`psk_fallback`，以及最近一次成功、错误、探测和 Agent 信息，不主动连接。 |
+| `set_remote` | `ip`, `port`, `psk?` | 动态设置远端 IPv4 与端口（两者必填）及可选运行期 `psk`；`psk` 仅在当前进程内存中绑定该 `ip:port`，不传则使用默认 `JARK006_PSK`。总是丢弃缓存会话（即使地址未变化），使下一次调用重新建立连接。 |
 | `agent_info` | `response_mode?` | 查询版本、协议、运行实例、平台和能力；`full` 另返回构建、操作清单、限制和更新路径。 |
-| `remote_probe` | `timeout_ms?` | 主动连接或健康检查远端，返回可达性、延迟、Agent 信息或结构化错误。 |
+| `remote_probe` | `timeout_ms?` | 主动连接或健康检查远端，返回可达性、延迟、`custom_psk`/`psk_fallback`、Agent 信息或结构化错误。 |
 | `wait_remote` | `wait_for?`, `timeout_ms?`, `poll_interval_ms?`, `probe_timeout_ms?` | 有界轮询远端，等待 `online`、`offline` 或 `offline_then_online`。 |
 | `reboot` | `delay_ms?` | 请求 Agent 延迟重启设备，并将 proxy 生命周期状态切换为 `rebooting`。 |
 | `agent_update` | `local_path`, `timeout_ms?`, `poll_interval_ms?`, `probe_timeout_ms?` | 上传并验证 Agent 候选程序，原子替换、重启验证，失败时自动回滚。 |
@@ -119,7 +119,7 @@ start/health 必填，stop 可选，rollback_start 默认使用 start；全部�
 
 - system_info 的 Linux 集合有界：网卡 128、地址 512、路由 256、监听端口 512、mount 256、工具链 24。available/truncated 区分采集可用性和截断；read_only 同时检查挂载点及 superblock。其他平台仅返回可靠可采集的值，不将缺失值当作已确认没有资源。
 - environment 最多搜索 128 个绝对 PATH 目录，忽略相对路径、非 UTF-8 路径及超过 4 KiB 的条目，报告搜索是否完整。检测到 shell、BusyBox 或 systemctl 文件不证明实际可用。
-- remote_status 被动返回缓存，cached 不保证在线；set_remote 至少指定 IP 或 port，未指定部分保留。remote_probe 默认 5 秒，范围 100..=30,000 ms。
+- remote_status 被动返回缓存，cached 不保证在线；set_remote 必须同时指定 ip 与 port，可选 psk（1..=4,096 UTF-8 字节、无 NUL）仅绑定该 ip:port 且不持久化，不传则用默认 PSK；自定义 PSK 认证失败时自动回退默认 PSK 并在成功后就地降级（通过 custom_psk/psk_fallback 报告）。remote_probe 默认 5 秒，范围 100..=30,000 ms。
 - wait_remote 支持 online/offline/offline_then_online。正常默认 online，重启/更新时默认 offline_then_online；总超时默认 120 秒，范围 1..=600,000 ms，轮询默认 1 秒、范围 100..=10,000 ms，probe_timeout 默认 5 秒、范围 100..=30,000 ms。离线后再在线或实例 ID 变化均可确认切换。
 - reboot 延迟默认 1 秒、范围 250..=10,000 ms；Linux 要 root，Windows 使用系统重启程序，macOS unsupported。acknowledged/disconnect_observed 区分确认与实际断开，不把普通超时等同于重启成功。
 - agent_update 的等待/探测参数沿用 wait_remote；结果 status 为 updated/rolled_back/timed_out/unconfirmed。确认成功必须检查关联本次尝试的最终回执。安装路径和 last_result 见 Agent 信息 full；操作步骤见[运维指南](OPERATIONS.md#更新-agent)。

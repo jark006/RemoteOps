@@ -687,7 +687,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remote-ops-agent"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "remote-ops-protocol"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "remote-ops-proxy"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "globset",
  "jsonschema",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "remote-ops-version"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "chrono",
 ]

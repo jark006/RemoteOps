@@ -40,12 +40,11 @@ proxy 参数放在 MCP 客户端的 args 中：
 | `--response-mode compact\|full` | 默认 compact，单次调用可覆盖 |
 | `--timeout-ms N` | 远端操作 I/O 超时，默认 310,000 ms；不是后台任务的运行期限 |
 | `--max-transfer-bytes N` | PC 端单文件上限，默认 4 GiB；仍受 Agent 一侧上限约束 |
-| `--psk SECRET` | 握手密钥，非空 UTF-8 字符串，默认使用公开的内置值 |
 | `--version` / `-v` | 查看版本并退出 |
 
 客户端自身还有工具调用超时。长时间上传、更新或 batch 时，应给客户端足够等待预算；调整 proxy I/O 超时不会自动修改客户端或具体命令的期限。
 
-两端必须使用同一个 PSK。`set_remote` 切换地址时沿用当前 proxy 的启动密钥。命令行密钥可能出现在进程列表和启动配置中，传输内容为明文。
+Agent 可按需通过 `--psk` 设置自定义握手密钥；proxy 不提供 `--psk` 参数也不持久化密钥，而是在运行期通过 `set_remote(ip, port, psk?)` 临时为该 `ip:port` 绑定密钥（省略时使用公开内置值 `JARK006_PSK`）。若 proxy 配置的自定义密钥认证失败，会自动回退默认 `JARK006_PSK` 重试一次并在成功后就地降级，两端均失败才报错。Agent 命令行密钥可能出现在进程列表和启动配置中，传输内容为明文。
 
 ## Linux：systemd 自启
 

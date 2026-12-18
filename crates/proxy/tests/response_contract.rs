@@ -102,7 +102,11 @@ fn compact_and_full_results_match_schemas_over_stdio_and_wire() {
                 {"tool":"agent_info","arguments":{"response_mode":"compact"}}
             ]}),
         ),
-        call(9, "set_remote", json!({"port":address.port()})),
+        call(
+            9,
+            "set_remote",
+            json!({"ip":address.ip().to_string(),"port":address.port()}),
+        ),
         call(10, "remote_status", json!({"response_mode":"full"})),
     ];
     let names = requests

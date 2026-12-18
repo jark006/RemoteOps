@@ -648,15 +648,24 @@ pub(super) fn definition(tool_id: Tool) -> Value {
         Tool::SetRemote => tool(
             tool_id,
             "Set remote",
-            "Change the remote IPv4 address, port, or both for subsequent calls; at least one must be provided. Always drops the cached session so the next call reconnects, including when the address is unchanged",
+            "Set the remote IPv4 address, port, and optional PSK for subsequent calls; ip and port are required. The PSK is bound to this ip:port in memory for the current proxy process only; omitting psk uses the built-in default PSK. Always drops the cached session so the next call reconnects, including when the address is unchanged",
             props(&[
                 (
                     "ip",
                     json!({"type":"string","format":"ipv4","description":"Remote IPv4 address"}),
                 ),
                 ("port", integer_prop(1, Some(65_535), "Remote TCP port")),
+                (
+                    "psk",
+                    json!({
+                        "type":"string",
+                        "minLength":1,
+                        "maxLength":crate::client::MAX_PSK_BYTES,
+                        "description":"Optional pre-shared key bound to this ip:port in memory only; omit to use the built-in default PSK"
+                    }),
+                ),
             ]),
-            &[],
+            &["ip", "port"],
         ),
         Tool::AgentInfo => tool(
             tool_id,

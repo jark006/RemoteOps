@@ -22,7 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--proxy", type=Path, required=True)
-    parser.add_argument("--psk", help="Test with a custom PSK on both binaries")
+    parser.add_argument("--psk", help="Test with a custom PSK on the Agent and runtime set_remote on the proxy")
     parser.add_argument("--systemd", action="store_true", help="Linux root: create an isolated transient test unit with the recommended policy")
     parser.add_argument("--defer-reap", action="store_true", help="Linux: leave the old Agent as a zombie until the update completes")
     args = parser.parse_args()
@@ -60,7 +60,7 @@ def main():
             if reaper:
                 reaper.start()
             proxy_command = [str(proxy_binary), "--remote", f"127.0.0.1:{port}"]
-            proxy = subprocess.Popen([*proxy_command, *psk_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+            proxy = subprocess.Popen(proxy_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
             current_pid = old_pid
             request_id = 0
             def call(name, arguments):
@@ -83,17 +83,32 @@ def main():
                             log.seek(0)
                             raise RuntimeError(log.read().decode(errors="replace"))
                         time.sleep(0.05)
-                before = call("agent_info", {"response_mode": "full"})
                 cases = []
-                if psk_args:
-                    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remote_probe", "arguments": {"timeout_ms": 1000}}}
-                    for rejected_psk in ([], ["--psk", args.psk + "-wrong"]):
-                        rejected = subprocess.run([*proxy_command, *rejected_psk], input=json.dumps(request) + "\n", text=True, encoding="utf-8", capture_output=True, timeout=5, check=True)
-                        probe = json.loads(rejected.stdout)["result"]["structuredContent"]
-                        assert probe["reachable"] is False, probe
-                        assert probe["error"]["request_started"] is False, probe
-                        assert "authentication failed" in probe["error"]["message"], probe
+                if args.psk is not None:
+                    probe_request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remote_probe", "arguments": {"timeout_ms": 1000}}}
+                    default_rejected = subprocess.run(proxy_command, input=json.dumps(probe_request) + "\n", text=True, encoding="utf-8", capture_output=True, timeout=5, check=True)
+                    default_probe = json.loads(default_rejected.stdout)["result"]["structuredContent"]
+                    assert default_probe["reachable"] is False, default_probe
+                    assert default_probe["error"]["request_started"] is False, default_probe
+                    assert "authentication failed" in default_probe["error"]["message"], default_probe
+
+                    wrong_requests = "\n".join([
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "set_remote", "arguments": {"ip": "127.0.0.1", "port": port, "psk": args.psk + "-wrong"}}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remote_probe", "arguments": {"timeout_ms": 1000}}}),
+                    ]) + "\n"
+                    wrong_rejected = subprocess.run(proxy_command, input=wrong_requests, text=True, encoding="utf-8", capture_output=True, timeout=5, check=True)
+                    wrong_probe = json.loads(wrong_rejected.stdout.splitlines()[1])["result"]["structuredContent"]
+                    assert wrong_probe["reachable"] is False, wrong_probe
+                    assert wrong_probe["custom_psk"] is True, wrong_probe
+                    assert wrong_probe["psk_fallback"] is False, wrong_probe
+                    assert wrong_probe["error"]["request_started"] is False, wrong_probe
+                    assert "authentication failed" in wrong_probe["error"]["message"], wrong_probe
                     cases.append("default-and-wrong-psk-rejected")
+
+                    configured = call("set_remote", {"ip": "127.0.0.1", "port": port, "psk": args.psk})
+                    assert configured["custom_psk"] is True, configured
+                    assert configured["psk_fallback"] is False, configured
+                before = call("agent_info", {"response_mode": "full"})
                 success = call("agent_update", {"local_path": str(candidate), "timeout_ms": 20000, "poll_interval_ms": 100, "probe_timeout_ms": 1000})
                 current_pid = success["current_agent"]["runtime"]["pid"]
                 assert success["status"] == "updated", success

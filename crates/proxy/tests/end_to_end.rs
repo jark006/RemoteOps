@@ -805,17 +805,21 @@ fn remote_can_switch_between_authenticated_endpoints() {
     // Re-pointing at the same address drops the cached session, so the next call
     // reconnects to the same endpoint.
     let unchanged = client
-        .set_remote(Some(*first_remote.ip()), Some(first_remote.port()))
+        .set_remote(*first_remote.ip(), first_remote.port(), None)
         .unwrap();
     assert_eq!(unchanged["connected"], false);
     assert_eq!(unchanged["address"], first_address.to_string());
+    assert_eq!(unchanged["custom_psk"], false);
+    assert_eq!(unchanged["psk_fallback"], false);
     assert_eq!(client.call("marker", json!({})).unwrap()["marker"], "first");
 
     let switched = client
-        .set_remote(Some(*second_remote.ip()), Some(second_remote.port()))
+        .set_remote(*second_remote.ip(), second_remote.port(), None)
         .unwrap();
     assert_eq!(switched["connected"], false);
     assert_eq!(switched["address"], second_address.to_string());
+    assert_eq!(switched["custom_psk"], false);
+    assert_eq!(switched["psk_fallback"], false);
     assert_eq!(
         client.call("marker", json!({})).unwrap()["marker"],
         "second"
@@ -823,4 +827,162 @@ fn remote_can_switch_between_authenticated_endpoints() {
 
     first_server.join().unwrap();
     second_server.join().unwrap();
+}
+
+#[test]
+fn stdio_proxy_rejects_cli_psk_and_supports_runtime_psk_and_fallback() {
+    let rejected = Command::new(env!("CARGO_BIN_EXE_remote-ops-proxy"))
+        .args(["--psk", "secret"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+
+    let custom_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let custom_addr = custom_listener.local_addr().unwrap();
+    let default_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let default_addr = default_listener.local_addr().unwrap();
+
+    let custom_server = thread::spawn(move || {
+        // 1. Default PSK probe fails authentication.
+        let (stream, _) = custom_listener.accept().unwrap();
+        assert!(
+            Session::accept(
+                stream,
+                b"e2e-secret",
+                SessionOptions::agent(),
+                DEFAULT_MAX_CONTROL_BYTES,
+            )
+            .is_err()
+        );
+        // 2. Runtime set_remote with the matching PSK succeeds.
+        let (stream, _) = custom_listener.accept().unwrap();
+        let mut session = Session::accept(
+            stream,
+            b"e2e-secret",
+            SessionOptions::agent(),
+            DEFAULT_MAX_CONTROL_BYTES,
+        )
+        .unwrap();
+        let frame = session.receive().unwrap();
+        let request: RemoteRequest = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.operation, INTERNAL_PING_OPERATION);
+        session
+            .send_json(
+                FrameType::Response,
+                frame.request_id,
+                &RemoteResponse::success(json!({
+                    "name": "remote-ops-agent",
+                    "runtime": {"instance_id": "custom-endpoint"},
+                    "supported_operations": []
+                })),
+            )
+            .unwrap();
+    });
+
+    let default_server = thread::spawn(move || {
+        // 1. Wrong custom PSK fails authentication.
+        let (stream, _) = default_listener.accept().unwrap();
+        assert!(
+            Session::accept(
+                stream,
+                BUILTIN_PSK,
+                SessionOptions::agent(),
+                DEFAULT_MAX_CONTROL_BYTES,
+            )
+            .is_err()
+        );
+        // 2. Automatic fallback to BUILTIN_PSK succeeds.
+        let (stream, _) = default_listener.accept().unwrap();
+        let mut session = Session::accept(
+            stream,
+            BUILTIN_PSK,
+            SessionOptions::agent(),
+            DEFAULT_MAX_CONTROL_BYTES,
+        )
+        .unwrap();
+        let frame = session.receive().unwrap();
+        let request: RemoteRequest = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(request.operation, INTERNAL_PING_OPERATION);
+        session
+            .send_json(
+                FrameType::Response,
+                frame.request_id,
+                &RemoteResponse::success(json!({
+                    "name": "remote-ops-agent",
+                    "runtime": {"instance_id": "default-endpoint"},
+                    "supported_operations": []
+                })),
+            )
+            .unwrap();
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_remote-ops-proxy"))
+        .args(["--remote", &custom_addr.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remote_probe","arguments":{"timeout_ms":1000}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_remote","arguments":{"ip":"127.0.0.1","port":custom_addr.port(),"psk":"e2e-secret"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"remote_probe","arguments":{"timeout_ms":1000}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_remote","arguments":{"ip":"127.0.0.1","port":default_addr.port(),"psk":"wrong-secret"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"remote_probe","arguments":{"timeout_ms":1000}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"remote_status","arguments":{}}}),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 6);
+
+    let first_probe = &lines[0]["result"]["structuredContent"];
+    assert_eq!(first_probe["reachable"], false);
+    assert_eq!(first_probe["custom_psk"], false);
+    assert_eq!(first_probe["psk_fallback"], false);
+
+    let set_custom = &lines[1]["result"]["structuredContent"];
+    assert_eq!(set_custom["custom_psk"], true);
+    assert_eq!(set_custom["psk_fallback"], false);
+
+    let custom_probe = &lines[2]["result"]["structuredContent"];
+    assert_eq!(custom_probe["reachable"], true);
+    assert_eq!(custom_probe["custom_psk"], true);
+    assert_eq!(custom_probe["psk_fallback"], false);
+    assert_eq!(
+        custom_probe["agent_info"]["runtime"]["instance_id"],
+        "custom-endpoint"
+    );
+
+    let set_fallback_target = &lines[3]["result"]["structuredContent"];
+    assert_eq!(set_fallback_target["custom_psk"], true);
+    assert_eq!(set_fallback_target["psk_fallback"], false);
+
+    let fallback_probe = &lines[4]["result"]["structuredContent"];
+    assert_eq!(fallback_probe["reachable"], true);
+    assert_eq!(fallback_probe["custom_psk"], false);
+    assert_eq!(fallback_probe["psk_fallback"], true);
+    assert_eq!(
+        fallback_probe["agent_info"]["runtime"]["instance_id"],
+        "default-endpoint"
+    );
+
+    let final_status = &lines[5]["result"]["structuredContent"];
+    assert_eq!(final_status["custom_psk"], false);
+    assert_eq!(final_status["psk_fallback"], true);
+
+    custom_server.join().unwrap();
+    default_server.join().unwrap();
 }
